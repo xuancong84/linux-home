@@ -1,74 +1,308 @@
 #!/bin/sh
+# /etc/lessfilter — preview filter called by lesspipe via ~/.lessfilter.
+# Exit 0 = we produced output for less; exit 1 = fall through to lesspipe defaults.
 
-file=$1
-mime=$(file -Lb --mime-type -- "$file" 2>/dev/null) || exit 1
+file="$1"
+[ -e "$file" ] || exit 1
 
-detect_kitty_graphics()
-{
-	command -v kitten >/dev/null 2>&1 || return 1
+mime=$(file --brief --mime-type --dereference -- "$file" 2>/dev/null)
 
-	kitten icat \
-		--detect-support \
-		--detection-timeout 1 \
-		</dev/tty 2>&1
+# stdout is a pipe here, so get the real terminal size from the controlling tty
+size=$( (stty size < /dev/tty) 2>/dev/null )
+rows=${size%% *}
+cols=${size##* }
+rows=${rows:-40}
+cols=${cols:-100}
+
+supports_kitty_graphics() {
+	if [ -n "$TMUX" ]; then
+		# under tmux, icat places images via unicode placeholders, which the
+		# outer terminal must render; kitty/wezterm/ghostty do, konsole does NOT
+		# (it draws the image misplaced and shows placeholder glyph garbage)
+		case "$(tmux display-message -p '#{client_termname}' 2>/dev/null)" in
+			*kitty*|*wezterm*|*ghostty*) ;;
+			*) return 1 ;;
+		esac
+		# verify passthrough actually reaches the terminal (allow-passthrough on)
+		kitty +kitten icat --detect-support >/dev/null 2>&1
+		return $?
+	fi
+	# fast path: we're inside kitty itself
+	[ -n "$KITTY_WINDOW_ID" ] && return 0
+	[ "${TERM#*kitty}" != "$TERM" ] && return 0
+	# otherwise ask the terminal directly — catches konsole/wezterm/ghostty, which
+	# speak the kitty graphics protocol without setting kitty env vars
+	kitty +kitten icat --detect-support >/dev/null 2>&1
 }
 
-case "$mime" in
-	image/*)
-		transfer=
-		if transfer=$(detect_kitty_graphics)
-		then
-			case "$transfer" in
-				file|memory|stream)
-					kitten icat \
-						--stdin=no \
-						--transfer-mode="$transfer" \
-						-- "$file" \
-						</dev/tty >/dev/tty 2>/dev/tty
-					;;
-				*)
-					chafa \
-						--format=symbols \
-						--animate=off \
-						-- "$file" \
-						</dev/tty >/dev/tty 2>/dev/tty
-					;;
-			esac
-		else
-			chafa \
-				--format=symbols \
-				--animate=off \
-				-- "$file" \
-				</dev/tty >/dev/tty 2>/dev/tty
-		fi
-		;;
+show_pixel_media() (
+	# A subshell keeps the cleanup trap local to media playback.
+	if ! command -v mpv >/dev/null 2>&1; then
+		printf 'Cannot preview media: mpv is not installed.\n'
+		return 1
+	fi
 
-	video/*)
-		if ! command -v mpv >/dev/null 2>&1
-		then
-			printf '%s\n' \
-				"Cannot preview video: mpv is not installed." \
-				>/dev/tty
-		elif transfer=$(detect_kitty_graphics)
-		then
-			# Pixel-based terminal playback.
-			mpv \
-				--profile=sw-fast \
-				--vo=kitty \
-				--really-quiet \
-				-- "$file" \
-				</dev/tty >/dev/tty 2>/dev/tty
-		else
-			# Portable Unicode-block terminal playback.
-			mpv \
-				--profile=sw-fast \
-				--vo=tct \
-				--really-quiet \
-				-- "$file" \
-				</dev/tty >/dev/tty 2>/dev/tty
+	viewer_dir=$(mktemp -d "${TMPDIR:-/tmp}/lessfilter-viewer.XXXXXX") || return 1
+	trap 'rm -rf "$viewer_dir"' EXIT
+	media_tty=/dev/tty
+	set --
+	if [ -n "$TMUX" ]; then
+		# mpv 0.37 cannot wrap Kitty graphics for tmux. Write directly to
+		# the attached client's terminal instead, bounded to this pane.
+		# When several clients are attached, tmux chooses a client; allow
+		# an explicit choice because a pane has no unique owning client.
+		media_tty=${LESS_PIXEL_CLIENT_TTY:-$(tmux display-message -p -t "${TMUX_PANE:-}" '#{client_tty}' 2>/dev/null)}
+		case "$media_tty" in
+			/dev/*) ;;
+			*) printf 'Cannot preview media: no attached tmux client.\n'; return 1 ;;
+		esac
+		if [ ! -w "$media_tty" ]; then
+			printf 'Cannot preview media: client terminal is not writable.\n'
+			return 1
 		fi
+		# Read cell and pixel geometry from the client tty (including over SSH).
+		# Use whole pixels per cell: terminal padding must not enlarge the image.
+		geometry=$(python3 - "$media_tty" "${TMUX_PANE:-}" <<'PYGEOMETRY'
+import fcntl, os, struct, subprocess, sys, termios
+client, pane = sys.argv[1:]
+def fmt(value):
+    return subprocess.check_output(['tmux', 'display-message', '-p', '-c', client,
+                                    '-t', pane, value], text=True).strip()
+try:
+    left, top, cols, rows = map(int, fmt('#{pane_left} #{pane_top} #{pane_width} #{pane_height}').split())
+    fd = os.open(client, os.O_RDONLY | os.O_NOCTTY)
+    try:
+        nr, nc, px, py = struct.unpack('HHHH', fcntl.ioctl(fd, termios.TIOCGWINSZ, bytes(8)))
+    finally:
+        os.close(fd)
+    if not nr or not nc or px < nc or py < nr:
+        raise ValueError('client tty does not report pixel dimensions')
+    status = fmt('#{status}')
+    lines = 1 if status == 'on' else 0 if status == 'off' else int(status)
+    if fmt('#{status-position}') == 'top':
+        top += lines
+    if left + cols > nc or top + rows > nr:
+        raise ValueError('pane is outside the visible client area')
+    print(left + 1, top + 1, cols, rows, cols * (px // nc), rows * (py // nr))
+except (ValueError, OSError, subprocess.CalledProcessError) as error:
+    print('Cannot position pixel preview: ' + str(error), file=sys.stderr)
+    sys.exit(1)
+PYGEOMETRY
+		) || return 1
+		set -- $geometry
+		viewport_width=$5
+		viewport_height=$6
+		set -- "--vo-kitty-left=$1" "--vo-kitty-top=$2" \
+		    "--vo-kitty-cols=$3" "--vo-kitty-rows=$4" \
+		    "--vo-kitty-width=$5" "--vo-kitty-height=$6" \
+		    --vo-kitty-alt-screen=no --vo-kitty-config-clear=no
+		# mpv leaves the image behind without its alternate screen. Delete it
+		# explicitly and repaint tmux. mpv 0.37 does not assign image IDs,
+		# so only one pixel preview per client can be displayed at a time.
+		trap 'printf "\033_Ga=d,d=A;\033\\" >"$media_tty"; tmux refresh-client -t "$media_tty" 2>/dev/null || :; rm -rf "$viewer_dir"' EXIT
+	fi
+
+	# Konsole supports ordinary Kitty graphics, but not the Unicode
+	# placeholders used by icat/timg inside tmux. Do not reuse that test.
+	if [ "${LESS_PIXEL_PROTOCOL:-}" = kitty ] ||
+	   [ -n "$KONSOLE_VERSION" ] || [ -n "$KITTY_WINDOW_ID" ] ||
+	   [ "${TERM#*kitty}" != "$TERM" ]; then
+		media_vo=kitty
+	elif [ -z "$TMUX" ] && supports_kitty_graphics; then
+		media_vo=kitty
+	else
+		printf 'Pixel preview requires a Kitty-graphics terminal. For SSH from Konsole, export LESS_PIXEL_PROTOCOL=kitty.\n'
+		return 1
+	fi
+
+	if [ -z "$TMUX" ]; then
+		geometry=$(python3 - <<'PYVIEW'
+import fcntl, struct, termios
+with open('/dev/tty', 'rb', buffering=0) as tty:
+    rows, cols, width, height = struct.unpack('HHHH', fcntl.ioctl(tty, termios.TIOCGWINSZ, bytes(8)))
+print(width or 320, height or 240)
+PYVIEW
+		) || return 1
+		set -- $geometry
+		viewport_width=$1
+		viewport_height=$2
+		set --
+	fi
+	cat >"$viewer_dir/lessview.lua" <<'LUA'
+local mp = require 'mp'
+local opts = {width=320, height=240}
+require 'mp.options'.read_options(opts, 'lessview')
+local wide, position = false, 0
+local function apply()
+    local p = mp.get_property_native('video-params')
+    if not p or not p.dw or not p.dh then return end
+    local aspect = p.dw / p.dh
+    if p.rotate == 90 or p.rotate == 270 then aspect = 1 / aspect end
+    local zoom = wide and math.max(1, opts.width / opts.height / aspect) or 1
+    local scaled_height = opts.width / aspect
+    local overflow = math.max(0, scaled_height - opts.height)
+    mp.set_property_number('video-zoom', math.log(zoom) / math.log(2))
+    mp.set_property_number('video-pan-y', wide and (0.5-position)*overflow/scaled_height or 0)
+end
+mp.add_forced_key_binding('w', 'fit-width', function()
+    wide = not wide
+    position = 0
+    apply()
+    mp.osd_message(wide and 'Fit width — Up/Down: scroll, w: fit page' or 'Fit page — w: fit width', 2)
+end)
+local function scroll(direction)
+    if not wide then return end
+    local p = mp.get_property_native('video-params')
+    if not p or not p.dw or not p.dh then return end
+    local aspect = p.dw/p.dh
+    if p.rotate == 90 or p.rotate == 270 then aspect = 1/aspect end
+    local overflow = opts.width/aspect - opts.height
+    if overflow <= 0 then return end
+    position = math.max(0, math.min(1, position + direction*opts.height*0.15/overflow))
+    apply()
+end
+mp.add_forced_key_binding('UP', 'scroll-up', function() scroll(-1) end, {repeatable=true})
+mp.add_forced_key_binding('DOWN', 'scroll-down', function() scroll(1) end, {repeatable=true})
+mp.observe_property('video-params', 'native', function() position=0; apply() end)
+mp.register_event('file-loaded', function() position=0; apply() end)
+LUA
+	set -- "$@" "--script=$viewer_dir/lessview.lua" \
+	    "--script-opts=lessview-width=$viewport_width,lessview-height=$viewport_height" \
+	    "--input-ipc-server=$viewer_dir/control"
+
+	# Stream pixels through the tty (also works over SSH); never use shared
+	# memory, which would refer to the remote host. Hold still images until q.
+	# Keep keyboard input on the pane's tty; only graphics bypass tmux.
+	# --no-config prevents personal mpv settings opening a GUI window.
+	if [ -n "${pages_playlist:-}" ]; then
+		set -- "$@" "--playlist=$pages_playlist" "--input-conf=$pages_keys" \
+		    '--osd-playing-msg=Page ${playlist-pos-1}/${playlist-count} — Left/Right: pages, w: fit width, Up/Down: scroll, q: return'
+	else
+		set -- "$@" -- "$file"
+	fi
+	mpv --no-config --profile=sw-fast --vo="$media_vo" --vo-kitty-use-shm=no --image-display-duration=inf --really-quiet \
+		"$@" </dev/tty >"$media_tty" 2>/dev/tty
+)
+
+show_pixel_document() (
+	# Keep conversion files and traps isolated from the pixel renderer.
+	file="$1"
+	document_type=$2
+	dependencies="pdftoppm mpv python3"
+	[ "$document_type" = pdf ] || dependencies="$dependencies soffice"
+	for dependency in $dependencies; do
+		if ! command -v "$dependency" >/dev/null 2>&1; then
+			printf 'Cannot preview document: %s is not installed.\n' "$dependency"
+			return 0
+		fi
+	done
+	workdir=$(mktemp -d "${TMPDIR:-/tmp}/lessfilter-document.XXXXXX") || {
+		printf 'Cannot create document preview directory.\n'
+		return 0
+	}
+	trap 'rm -rf "$workdir"' EXIT
+	# Do not write to the less pipe until the interactive viewer finishes:
+	# otherwise less and mpv can compete for keyboard input.
+	printf 'Rendering %s as pages, please wait...\n' "${file##*/}" >/dev/tty
+	if [ "$document_type" = pdf ]; then
+		pdf=$file
+	else
+		if ! soffice --headless --norestore \
+			"-env:UserInstallation=file://$workdir/ooprofile" \
+			--convert-to pdf --outdir "$workdir" "$file" >"$workdir/convert.log" 2>&1
+		then
+			printf 'Cannot preview %s: PDF conversion failed.\n' "${file##*/}"
+			return 0
+		fi
+		pdf=$workdir/${file##*/}
+		pdf=${pdf%.*}.pdf
+	fi
+	if [ ! -s "$pdf" ]; then
+		printf 'Cannot preview %s: no readable PDF was produced.\n' "${file##*/}"
+		return 0
+	fi
+	# Render at 150 dpi; mpv scales the raster to fit the pane in pixels.
+	if ! pdftoppm -png -r 150 -- "$pdf" "$workdir/page" 2>/dev/null; then
+		printf 'Cannot preview %s: page rendering failed.\n' "${file##*/}"
+		return 0
+	fi
+	set -- "$workdir"/page-*.png
+	if [ ! -f "$1" ]; then
+		printf 'Cannot preview %s: no pages were rendered.\n' "${file##*/}"
+		return 0
+	fi
+	pages_playlist=$workdir/pages.m3u
+	pages_keys=$workdir/input.conf
+	# pdftoppm pads page numbers, so glob ordering is page ordering.
+	printf '%s\n' "$@" >"$pages_playlist"
+	cat >"$pages_keys" <<'KEYS'
+RIGHT playlist-next weak
+LEFT playlist-prev weak
+PGDWN playlist-next weak
+PGUP playlist-prev weak
+SPACE playlist-next weak
+HOME playlist-play-index 0
+END playlist-play-index -1
+q quit
+ESC quit
+KEYS
+	if show_pixel_media; then
+		printf '(finished: %s — press :n / :p to switch files, q to exit less)\n' "${file##*/}"
+	else
+		printf '(preview failed: %s)\n' "${file##*/}"
+	fi
+	return 0
+)
+
+# DOCX/PDF pixel previews are opt-in; unset keeps the original text handlers.
+if [ "${LESS_PIXEL_PROTOCOL+x}" = x ]; then
+	LESS_PIXEL_PROTOCOL=${LESS_PIXEL_PROTOCOL:-kitty}
+	extension=$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')
+	case "$mime:$extension" in
+		application/pdf:*|*:*.pdf)
+			show_pixel_document "$file" pdf
+			exit 0
+			;;
+		application/vnd.openxmlformats-officedocument.wordprocessingml.document:*|*:*.docx)
+			show_pixel_document "$file" office
+			exit 0
+			;;
+	esac
+fi
+
+case "$mime" in
+	application/vnd.openxmlformats-officedocument.presentationml.presentation)
+		show_pixel_document "$file" office && exit 0
+		;;
+	image/*|video/*)
+		if show_pixel_media "$file"; then
+			printf '(finished: %s — press :n / :p to switch files, q to exit less)\n' "${file##*/}"
+		else
+			printf '(preview failed: %s)\n' "${file##*/}"
+		fi
+		# Always supply text to less so it never falls back to binary bytes.
+		exit 0
+		;;
+	application/vnd.openxmlformats-officedocument.spreadsheetml.sheet|\
+	application/vnd.ms-excel|application/vnd.oasis.opendocument.spreadsheet)
+		xleak -i --max-rows 0 -- "$file" </dev/tty >/dev/tty 2>/dev/tty && exit 0
+		;;
+	application/vnd.openxmlformats-officedocument.wordprocessingml.document)
+		doxx --export ansi --force-ui --terminal-width "$cols" -- "$file" && exit 0
 		;;
 esac
 
-# Continue into Ubuntu's normal lesspipe handler.
+# fallback on extension in case file(1) misidentifies the MIME type
+case "$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')" in
+	*.xlsx|*.xls|*.xlsm|*.ods)
+		xleak --max-rows 0 -- "$file" && exit 0
+		;;
+	*.docx)
+		doxx --export ansi --terminal-width "$cols" -- "$file" && exit 0
+		;;
+	*.pptx)
+		show_pixel_document "$file" office && exit 0
+		;;
+esac
+
 exit 1

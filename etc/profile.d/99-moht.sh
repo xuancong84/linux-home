@@ -2,6 +2,8 @@
 
 # MOHT-specific configs
 export CLAUDE_CODE_MAX_OUTPUT_TOKENS=32768
+export KONSOLE_VERSION=${KONSOLE_VERSION:-230805}
+export LESS_PIXEL_PROTOCOL=kitty
 
 alias claude_use_anthropic='unset ANTHROPIC_BASE_URL;export ANTHROPIC_API_KEY=$CLAUDE_API_KEY;unset ANTHROPIC_AUTH_TOKEN;unset DISABLE_AUTOUPDATER;unset DISABLE_UPDATES;unset ANTHROPIC_DEFAULT_OPUS_MODEL;unset ANTHROPIC_DEFAULT_SONNET_MODEL;unset ANTHROPIC_DEFAULT_HAIKU_MODEL'
 alias claude_use_comp9='export ANTHROPIC_BASE_URL=http://10.8.0.9:9001;export ANTHROPIC_API_KEY=dummy;unset ANTHROPIC_AUTH_TOKEN;export DISABLE_AUTOUPDATER=1;export DISABLE_UPDATES=1;export ANTHROPIC_DEFAULT_OPUS_MODEL=comp9:Qwen3.6-35B-A3B;export ANTHROPIC_DEFAULT_SONNET_MODEL;export ANTHROPIC_DEFAULT_HAIKU_MODEL=comp9:Qwen3.6-35B-A3B'
@@ -20,7 +22,7 @@ if [[ "$SHELL" =~ /bash ]]; then
 fi
 
 # General Linux Shortcuts
-alias l='LESS=-rS less'
+alias l='less'
 alias ll='ls -al --color=auto'
 alias lr='less -r'
 alias t='top'
@@ -39,6 +41,7 @@ alias nv_run='DRI_PRIME=pci-0000_01_00_0 __VK_LAYER_NV_optimus=NVIDIA_only __NV_
 alias megaraid_check='/opt/MegaRAID/MegaCli/MegaCli64 -LdPdInfo -a0'
 alias sus="sudo su"
 alias sul='sudo -i'
+alias drop_cache='sync && echo 3 | sudo tee /proc/sys/vm/drop_caches'
 alias showmyip='curl https://ipinfo.io/ip'
 alias ld_debug='LD_DEBUG=libs,files VK_LOADER_DEBUG=all'
 alias xp_start='xpra start :100  --start-child=xterm --start-via-proxy=no --opengl=yes'
